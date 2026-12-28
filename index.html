@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="am">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ሰላም ቮይስ</title>
+<style>
+*{box-sizing:border-box;margin:0}
+body{font-family:'Noto Sans Ethiopic',system-ui,sans-serif;background:#1d1440;color:#f5f1ff;height:100dvh;display:flex;justify-content:center}
+main{width:100%;max-width:480px;display:flex;flex-direction:column;padding:16px;gap:14px;min-height:0}
+input,button{font:inherit;border:0;border-radius:12px;padding:12px 16px}
+input{background:#fff;color:#1d1440;min-width:0}
+button{background:#ffc53d;color:#1d1440;font-weight:700;cursor:pointer}
+:focus-visible{outline:3px solid #5ee6c5}
+[hidden]{display:none!important}
+#login{margin:auto 0;display:grid;gap:12px}
+#app{display:flex;flex-direction:column;gap:14px;flex:1;min-height:0}
+#seats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px}
+.seat{background:none;color:inherit;padding:0;font-size:13px;font-weight:400;overflow:hidden}
+.seat b{display:grid;place-items:center;width:62px;height:62px;margin:0 auto 4px;border-radius:50%;background:#35276b;font-size:24px;border:3px solid transparent}
+.seat.on b{background:#7b5cff}
+.seat.talk b{border-color:#5ee6c5;box-shadow:0 0 0 5px #5ee6c544}
+#log{flex:1;overflow-y:auto;background:#150e30;border-radius:14px;padding:12px;min-height:0;overflow-wrap:anywhere}
+#log p{margin-bottom:6px}
+#log strong{color:#ffc53d}
+.row{display:flex;gap:8px}
+.row input{flex:1}
+</style>
+</head>
+<body>
+<main>
+  <form id="login">
+    <h1>ሰላም ቮይስ 🎙️</h1>
+    <p>ክፍል ይግቡ፣ ወንበር ይያዙ፣ ያውሩ።</p>
+    <input id="name" placeholder="ስምዎ" maxlength="20" required>
+    <input id="room" placeholder="የክፍል ስም" maxlength="30" value="ቡና" required>
+    <button>ግባ</button>
+  </form>
+  <div id="app" hidden>
+    <h2 id="title"></h2>
+    <div id="seats"></div>
+    <div id="log" aria-live="polite"></div>
+    <div class="row">
+      <button id="mute" hidden>ድምፅ ዝጋ</button>
+      <button id="down" hidden>ወንበር ልቀቅ</button>
+      <button id="gift">🌹</button>
+    </div>
+    <form id="chat" class="row"><input id="text" placeholder="መልእክት ይጻፉ" maxlength="300"><button>ላክ</button></form>
+  </div>
+</main>
+<script src="/socket.io/socket.io.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const socket = io({ autoConnect: false });
+const peers = {}; // id -> {pc, sender, queue, audio, analyser}
+let mic = null, users = [], muted = false, ctx, myAnalyser;
+
+function analyse(stream) {
+  const a = ctx.createAnalyser(); a.fftSize = 256;
+  ctx.createMediaStreamSource(stream).connect(a);
+  return a;
+}
+function peer(id) {
+  if (peers[id]) return peers[id];
+  const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+  const p = peers[id] = { pc, queue: Promise.resolve(), audio: new Audio() };
+  p.audio.autoplay = true;
+  pc.onicecandidate = e => e.candidate && socket.emit('signal', { to: id, data: { candidate: e.candidate } });
+  pc.ontrack = e => {
+    const s = new MediaStream([e.track]);
+    p.audio.srcObject = s; p.audio.play().catch(() => {});
+    p.analyser = analyse(s);
+  };
+  return p;
+}
+async function call(id) {
+  const p = peer(id);
+  p.sender = p.pc.addTransceiver('audio', { direction: 'sendrecv' }).sender;
+  await p.pc.setLocalDescription(await p.pc.createOffer());
+  socket.emit('signal', { to: id, data: { sdp: p.pc.localDescription } });
+}
+socket.on('signal', ({ from, data }) => {
+  const p = peer(from);
+  p.queue = p.queue.then(async () => {
+    if (data.candidate) return p.pc.addIceCandidate(data.candidate);
+    await p.pc.setRemoteDescription(data.sdp);
+    if (data.sdp.type !== 'offer') return;
+    const t = p.pc.getTransceivers()[0];
+    t.direction = 'sendrecv'; p.sender = t.sender;
+    await p.sender.replaceTrack(mic ? mic.getAudioTracks()[0] : null);
+    await p.pc.setLocalDescription(await p.pc.createAnswer());
+    socket.emit('signal', { to: from, data: { sdp: p.pc.localDescription } });
+  }).catch(console.error);
+});
+socket.on('left', id => { peers[id]?.pc.close(); delete peers[id]; });
+
+function setMic(stream) {
+  mic?.getTracks().forEach(t => t.stop());
+  mic = stream; muted = false;
+  myAnalyser = stream && analyse(stream);
+  Object.values(peers).forEach(p => p.sender?.replaceTrack(stream ? stream.getAudioTracks()[0] : null));
+  $('mute').hidden = $('down').hidden = !stream;
+  $('mute').textContent = 'ድምፅ ዝጋ';
+}
+async function sit(i) {
+  if (users.some(u => u.seat === i)) return;
+  if (!mic) {
+    try { setMic(await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true } })); }
+    catch { return alert('ማይክሮፎን መጠቀም አልተቻለም። ፈቃድ ይስጡ።'); }
+  }
+  socket.emit('seat', i);
+}
+function render() {
+  $('seats').replaceChildren(...Array.from({ length: 8 }, (_, i) => {
+    const u = users.find(x => x.seat === i);
+    const b = document.createElement('button');
+    b.className = 'seat' + (u ? ' on' : '');
+    const icon = document.createElement('b');
+    icon.textContent = u ? (u.muted ? '🔇' : [...u.name][0]) : '+';
+    b.append(icon, u ? u.name : 'ባዶ');
+    b.dataset.id = u?.id || '';
+    b.onclick = () => sit(i);
+    return b;
+  }));
+}
+function say(name, text) {
+  const p = document.createElement('p'), s = document.createElement('strong');
+  s.textContent = name + ': ';
+  p.append(s, text); $('log').append(p);
+  $('log').scrollTop = $('log').scrollHeight;
+}
+socket.on('users', list => {
+  users = list; render();
+  $('title').textContent = `${$('room').value} (${list.length} ሰው)`;
+  // ሁለት ሰው አንድ ወንበር በአንድ ጊዜ ከነካ፣ የተሸነፈው ማይክ ይዘጋል
+  const me = list.find(u => u.id === socket.id);
+  if (mic && me?.seat === null) setTimeout(() => { if (users.find(u => u.id === socket.id)?.seat === null) setMic(null); }, 800);
+});
+socket.on('chat', m => say(m.name, m.text));
+
+$('login').onsubmit = e => {
+  e.preventDefault();
+  ctx = new AudioContext();
+  socket.connect();
+  socket.emit('join', { name: $('name').value, room: $('room').value }, res => {
+    if (res.error) return alert(res.error);
+    $('login').hidden = true; $('app').hidden = false;
+    res.peers.forEach(call);
+  });
+};
+socket.on('disconnect', () => { alert('ግንኙነት ተቋርጧል። እንደገና ይግቡ።'); location.reload(); });
+$('down').onclick = () => { setMic(null); socket.emit('seat', null); };
+$('mute').onclick = () => {
+  muted = !muted;
+  mic.getAudioTracks()[0].enabled = !muted;
+  $('mute').textContent = muted ? 'ድምፅ ክፈት' : 'ድምፅ ዝጋ';
+  socket.emit('mute', muted);
+};
+$('gift').onclick = () => socket.emit('chat', '🌹 ስጦታ ላከ');
+$('chat').onsubmit = e => { e.preventDefault(); socket.emit('chat', $('text').value); $('text').value = ''; };
+
+setInterval(() => {
+  document.querySelectorAll('.seat').forEach(el => {
+    const id = el.dataset.id;
+    const a = id && (id === socket.id ? (!muted && myAnalyser) : peers[id]?.analyser);
+    let loud = false;
+    if (a) {
+      const d = new Uint8Array(a.frequencyBinCount); a.getByteFrequencyData(d);
+      loud = d.reduce((x, y) => x + y, 0) / d.length > 15;
+    }
+    el.classList.toggle('talk', loud);
+  });
+}, 150);
+</script>
+</body>
+</html>
